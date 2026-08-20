@@ -1,4 +1,4 @@
-//! GASP recorder wiring (issue #683, steps 1–2) plus the *named half* of the
+//! GASP recorder wiring (issue #683, steps 1–2) plus the named portions of the
 //! session-graph emission ported from the `tools/gasp-emit` sidecar (#683
 //! item 5).
 //!
@@ -8,12 +8,11 @@
 //! `Agent::prompt_with_sender` so run/tool events are actually recorded. All
 //! four agent-start call sites in `src/prompt.rs` go through those helpers.
 //!
-//! Ported from the sidecar, and **only these three arms**: `session-start`
-//! (`session_start`), `task` (`task_planned`) and `session-end`
-//! (`session_end`), plus the `ensure_goal` helper the first two share.
-//! `task-result` is **still only in `tools/gasp-emit`** — unported, but **not
-//! blocked**. Read that as two separate facts, because conflating them cost
-//! five sessions.
+//! Ported from the sidecar: `session-start` (`session_start`), `task`
+//! (`task_planned`), `session-end` (`session_end`), and item 5a of
+//! `task-result` (`task_result_patch`): construct and propose the patch, then
+//! link it to the selected goal. Item 5b — eval, decision, patch-status, and
+//! failure recording — is still only in `tools/gasp-emit`.
 //!
 //! <!-- yoagent-version-claim: 0.16.5 -->
 //!
@@ -47,15 +46,16 @@
 //! analysis being re-run. That guard is the reason this correction cannot go
 //! stale the way the last one did.
 //!
-//! What is still true: `task-result` is **not ported**, and porting it is out
-//! of scope here. It needs `patch.base_project_ref`, `patch.artifacts` and
-//! `update_patch_status(…, PatchStatus::Promoted, …)`
-//! (`tools/gasp-emit/src/main.rs:166-268`). `session_end` is the odd one of
-//! the three: it has no store-generic `*_in` body, because `commit_run` /
+//! Item 5a uses `patch.base_project_ref`, `patch.artifacts`, `propose_patch`,
+//! and the `advances` link (`tools/gasp-emit/src/main.rs:166-199`). Item 5b
+//! still needs `record_eval`, decision creation, patch-status updates, and
+//! failure recording (`tools/gasp-emit/src/main.rs:200-268`). `session_end` is
+//! the odd one of the ported entry points: it has no store-generic `*_in`
+//! body, because `commit_run` /
 //! `release_lease` are `GitEventStore` *inherent* methods rather than
 //! `EventStore` trait methods, so it cannot be driven against a scratch store
 //! and is compile-tested only (its two pure halves are table-tested). All
-//! three ship **dormant**: nothing calls them yet, since their consumers are
+//! four ship **dormant**: nothing calls them yet, since their consumers are
 //! #683 items (3)+(7) (the operator-lane env bridge). They compile, they
 //! unit-test, they record nothing.
 //!
@@ -81,8 +81,8 @@ use std::sync::OnceLock;
 
 use tokio::sync::mpsc;
 use yoagent::gasp::{
-    ActorRef, EventStore, GaspGoal, GaspRecorder, GoalId, GoalRef, NodeId, RunId, StateError, Task,
-    TaskId, TaskStatus, YoAgentState,
+    ActorRef, ArtifactRef, EventStore, GaspGoal, GaspRecorder, GoalId, GoalRef, NodeId, PatchId,
+    ProjectRef, RunId, StateError, StatePatch, Task, TaskId, TaskStatus, YoAgentState,
 };
 use yoagent::{Agent, AgentEvent, AgentMessage, Content, Message};
 
@@ -267,11 +267,12 @@ pub(crate) async fn tee_prompt_messages(
 }
 
 // ---------------------------------------------------------------------------
-// Session-graph emission — the ported half of `tools/gasp-emit` (#683 item 5)
+// Session-graph emission — ported from `tools/gasp-emit` (#683 item 5)
 //
 // LANDED HERE: `session-start`, `task` (plus the `ensure_goal` helper they
-// share) and, since Day 168, `session-end`. STILL ONLY IN `tools/gasp-emit`:
-// `task-result` — UNPORTED, but **NOT BLOCKED**. Read those as two facts.
+// share), `session-end`, and item 5a of `task-result`: patch construction,
+// proposal, and its `advances` goal link. STILL ONLY IN `tools/gasp-emit`:
+// item 5b — eval, decision, patch-status, and failure recording.
 //
 // This comment used to say `task-result` was *unreachable*, because it names
 // `ProjectRef`, `ArtifactRef` and `PatchStatus` and "none of which appear
@@ -292,12 +293,12 @@ pub(crate) async fn tee_prompt_messages(
 // carries the `yoagent-version-claim` marker in the module doc above, pinned
 // to `Cargo.lock` by `tests/gasp_doc_version.rs`.
 //
-// This half is a prefix of the sequence, not a replacement for the sidecar.
+// Item 5a is a prefix of `task-result`, not a replacement for the sidecar arm.
 //
 // Everything below ships DORMANT: nothing calls `session_start` /
-// `task_planned` / `session_end` yet. Their consumers are #683 items (3)+(7),
-// the operator-lane env bridge, which is deliberately not wired here — wiring
-// it early would destroy the sidecar's session record.
+// `task_planned` / `task_result_patch` / `session_end` yet. Their consumers are
+// #683 items (3)+(7), the operator-lane env bridge, which is deliberately not
+// wired here — wiring it early would destroy the sidecar's session record.
 // ---------------------------------------------------------------------------
 
 /// The standing goal an evolve session serves when none is named. Copied
@@ -348,6 +349,11 @@ fn task_node_id(run_id: &str, num: &str) -> String {
     format!("task_{run_id}_{num}")
 }
 
+/// Node id of a proposed patch: `patch_{run_id}_{num}`.
+fn patch_node_id(run_id: &str, num: &str) -> String {
+    format!("patch_{run_id}_{num}")
+}
+
 /// Label stamped on a session run when the caller names no task.
 fn default_session_task_label(day: &str) -> String {
     format!("evolve session day {day}")
@@ -359,6 +365,12 @@ fn session_goal<'a>(requested: Option<&'a str>, recorder_goal: &'a str) -> &'a s
     let requested = requested.map(str::trim).filter(|s| !s.is_empty());
     let fallback = Some(recorder_goal.trim()).filter(|s| !s.is_empty());
     requested.or(fallback).unwrap_or(DEFAULT_GOAL)
+}
+
+/// Resolve a task-result goal through the session fallback first, then apply
+/// the same product-kind reroute used by planned tasks.
+fn task_result_goal(kind: &str, requested: Option<&str>, recorder_goal: &str) -> String {
+    goal_for_kind(kind, session_goal(requested, recorder_goal))
 }
 
 /// Create a standing goal node if absent (used for `goal_product_value`, which
@@ -507,6 +519,86 @@ async fn task_planned_in<S: EventStore>(
     Ok(())
 }
 
+/// Build item 5a's patch payload with the same identity and project artifact
+/// representation as the sidecar.
+#[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
+pub(crate) struct TaskResultPatchArgs<'a> {
+    pub(crate) run_id: &'a str,
+    pub(crate) num: &'a str,
+    pub(crate) title: &'a str,
+    pub(crate) pre_sha: &'a str,
+    pub(crate) post_sha: &'a str,
+    pub(crate) repo: &'a str,
+    pub(crate) branch: Option<&'a str>,
+}
+
+fn build_task_result_patch(args: &TaskResultPatchArgs<'_>, actor: ActorRef) -> StatePatch {
+    let &TaskResultPatchArgs {
+        run_id,
+        num,
+        title,
+        pre_sha,
+        post_sha,
+        repo,
+        branch,
+    } = args;
+    let mut patch = StatePatch::new(
+        PatchId::new(patch_node_id(run_id, num)),
+        title,
+        format!("commits {pre_sha}..{post_sha} in {repo}"),
+        actor,
+    );
+    patch.base_project_ref = Some(ProjectRef {
+        repo: repo.to_string(),
+        branch: branch.map(str::to_string),
+        commit: Some(pre_sha.to_string()),
+        worktree: None,
+    });
+    patch.artifacts =
+        vec![ArtifactRef::new("git-commit", format!("{repo}@{post_sha}")).with_hash(post_sha)];
+    patch
+}
+
+/// Record item 5a of a task result: propose its patch and link that patch as
+/// advancing the goal selected by the task kind.
+///
+/// This intentionally stops before item 5b: it records no eval, decision,
+/// patch-status update, or failure. Takes the existing recorder so the patch
+/// is appended by the session's one store and one writer.
+// Dormant for the same reason as [`session_start`] — #683 items (3)+(7).
+#[allow(dead_code)]
+pub(crate) async fn task_result_patch(
+    recorder: &GaspRecorder,
+    args: TaskResultPatchArgs<'_>,
+    kind: &str,
+    goal: Option<&str>,
+) -> Result<PatchId, StateError> {
+    let goal = task_result_goal(kind, goal, recorder.goal().as_str());
+    task_result_patch_in(recorder.state(), recorder.actor(), &args, &goal).await
+}
+
+/// Store-generic body of [`task_result_patch`].
+async fn task_result_patch_in<S: EventStore>(
+    state: &YoAgentState<S>,
+    actor: &ActorRef,
+    args: &TaskResultPatchArgs<'_>,
+    goal: &str,
+) -> Result<PatchId, StateError> {
+    ensure_goal(state, goal, actor).await?;
+    let patch = build_task_result_patch(args, actor.clone());
+    let patch_id = state.propose_patch(patch).await?;
+    state
+        .link(
+            actor.clone(),
+            NodeId::new(patch_id.as_str()),
+            "advances",
+            NodeId::new(goal),
+        )
+        .await?;
+    Ok(patch_id)
+}
+
 /// Outcome recorded for a session that names none. The sidecar's
 /// `unwrap_or_else(|| "done".into())`, named rather than inlined.
 const DEFAULT_SESSION_OUTCOME: &str = "done";
@@ -589,6 +681,149 @@ pub(crate) async fn session_end(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
+    use std::sync::{Arc, Mutex};
+    use yoagent::gasp::{Event, EventId};
+
+    #[derive(Debug, Clone, Default)]
+    struct FailingEventStore {
+        inner: Arc<Mutex<FailingEventStoreInner>>,
+    }
+
+    #[derive(Debug, Default)]
+    struct FailingEventStoreInner {
+        events: Vec<Event>,
+        failed_events: Vec<Event>,
+        append_attempts: usize,
+        fail_on_append: Option<usize>,
+    }
+
+    impl FailingEventStore {
+        fn fail_on_append(&self, attempt: usize) {
+            let mut inner = self.inner.lock().expect("test store lock");
+            inner.append_attempts = 0;
+            inner.fail_on_append = Some(attempt);
+        }
+
+        fn append_attempts(&self) -> usize {
+            self.inner.lock().expect("test store lock").append_attempts
+        }
+
+        fn events(&self) -> Vec<Event> {
+            self.inner.lock().expect("test store lock").events.clone()
+        }
+
+        fn failed_events(&self) -> Vec<Event> {
+            self.inner
+                .lock()
+                .expect("test store lock")
+                .failed_events
+                .clone()
+        }
+    }
+
+    #[async_trait]
+    impl EventStore for FailingEventStore {
+        async fn append(&self, events: Vec<Event>) -> Result<Vec<EventId>, StateError> {
+            let mut inner = self.inner.lock().expect("test store lock");
+            inner.append_attempts += 1;
+            if inner.fail_on_append == Some(inner.append_attempts) {
+                inner.failed_events = events;
+                return Err(StateError::Store(format!(
+                    "injected append failure {}",
+                    inner.append_attempts
+                )));
+            }
+            let ids = events.iter().map(|event| event.id.clone()).collect();
+            inner.events.extend(events);
+            Ok(ids)
+        }
+
+        async fn scan(&self) -> Result<Vec<Event>, StateError> {
+            Ok(self.events())
+        }
+
+        async fn scan_after(&self, event_id: Option<EventId>) -> Result<Vec<Event>, StateError> {
+            let events = self.events();
+            let Some(event_id) = event_id else {
+                return Ok(events);
+            };
+            let position = events
+                .iter()
+                .position(|event| event.id == event_id)
+                .ok_or_else(|| StateError::Store("test cursor not found".to_string()))?;
+            Ok(events.into_iter().skip(position + 1).collect())
+        }
+    }
+
+    async fn state_with_goal(
+        goal: &str,
+    ) -> (YoAgentState<FailingEventStore>, FailingEventStore, ActorRef) {
+        let store = FailingEventStore::default();
+        let state = YoAgentState::load(store.clone()).await.unwrap();
+        let actor = ActorRef::agent("yoyo");
+        state
+            .record_goal(GaspGoal::new(
+                GoalId::new(goal),
+                goal,
+                "test goal",
+                actor.clone(),
+            ))
+            .await
+            .unwrap();
+        (state, store, actor)
+    }
+
+    fn task_result_args(branch: Option<&'static str>) -> TaskResultPatchArgs<'static> {
+        TaskResultPatchArgs {
+            run_id: "run_42",
+            num: "03",
+            title: "Port task-result patch proposal",
+            pre_sha: "abc123",
+            post_sha: "def456",
+            repo: "yologdev/yoyo-evolve",
+            branch,
+        }
+    }
+
+    fn assert_no_item_5b_events(events: &[Event]) {
+        assert!(!events.iter().any(|event| {
+            matches!(
+                event.kind.as_str(),
+                "eval.finished" | "decision.created" | "patch.status_changed" | "failure.observed"
+            )
+        }));
+    }
+
+    fn contains_advances_link(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Array(values) => values.iter().any(contains_advances_link),
+            serde_json::Value::Object(fields) => {
+                let is_expected_link = fields.get("from").and_then(|value| value.as_str())
+                    == Some("patch_run_42_03")
+                    && fields.get("rel").and_then(|value| value.as_str()) == Some("advances")
+                    && fields.get("to").and_then(|value| value.as_str())
+                        == Some("goal_self_improvement");
+                is_expected_link || fields.values().any(contains_advances_link)
+            }
+            _ => false,
+        }
+    }
+
+    fn contains_string_field(value: &serde_json::Value, key: &str, expected: &str) -> bool {
+        match value {
+            serde_json::Value::Array(values) => values
+                .iter()
+                .any(|value| contains_string_field(value, key, expected)),
+            serde_json::Value::Object(fields) => {
+                fields.get(key).and_then(|value| value.as_str()) == Some(expected)
+                    || fields
+                        .values()
+                        .any(|value| contains_string_field(value, key, expected))
+            }
+            _ => false,
+        }
+    }
 
     #[test]
     fn unset_env_is_disabled_silently() {
@@ -768,6 +1003,165 @@ mod tests {
                 "task_node_id({run_id:?}, {num:?})"
             );
         }
+    }
+
+    #[test]
+    fn task_result_patch_matches_the_sidecar_with_and_without_branch() {
+        for branch in [Some("fix/683"), None] {
+            let patch = build_task_result_patch(&task_result_args(branch), ActorRef::agent("yoyo"));
+
+            assert_eq!(patch.id.as_str(), "patch_run_42_03");
+            assert_eq!(
+                patch.summary,
+                "commits abc123..def456 in yologdev/yoyo-evolve"
+            );
+            assert_eq!(
+                patch.base_project_ref,
+                Some(ProjectRef {
+                    repo: "yologdev/yoyo-evolve".to_string(),
+                    branch: branch.map(str::to_string),
+                    commit: Some("abc123".to_string()),
+                    worktree: None,
+                })
+            );
+            assert_eq!(patch.artifacts.len(), 1);
+            assert_eq!(patch.artifacts[0].kind, "git-commit");
+            assert_eq!(patch.artifacts[0].uri, "yologdev/yoyo-evolve@def456");
+            assert_eq!(patch.artifacts[0].hash.as_deref(), Some("def456"));
+        }
+    }
+
+    #[tokio::test]
+    async fn task_result_patch_links_product_to_product_goal() {
+        let store = FailingEventStore::default();
+        let state = YoAgentState::load(store.clone()).await.unwrap();
+        let actor = ActorRef::agent("yoyo");
+        let goal = task_result_goal("product", None, "goal_self_improvement");
+
+        let patch_id =
+            task_result_patch_in(&state, &actor, &task_result_args(Some("fix/683")), &goal)
+                .await
+                .unwrap();
+
+        let advances = state
+            .outgoing(NodeId::new(patch_id.as_str()), Some("advances"))
+            .await;
+        assert_eq!(advances.len(), 1);
+        assert_eq!(advances[0].rel, "advances");
+        assert_eq!(advances[0].to.as_str(), "goal_product_value");
+        assert_no_item_5b_events(&store.events());
+    }
+
+    #[tokio::test]
+    async fn task_result_patch_links_non_product_to_passed_session_goal() {
+        let (state, store, actor) = state_with_goal("goal_skill_quality").await;
+        let goal = task_result_goal(
+            "evolve",
+            Some("goal_skill_quality"),
+            "goal_self_improvement",
+        );
+
+        let patch_id = task_result_patch_in(&state, &actor, &task_result_args(None), &goal)
+            .await
+            .unwrap();
+
+        let advances = state
+            .outgoing(NodeId::new(patch_id.as_str()), Some("advances"))
+            .await;
+        assert_eq!(advances.len(), 1);
+        assert_eq!(advances[0].to.as_str(), "goal_skill_quality");
+        assert_no_item_5b_events(&store.events());
+    }
+
+    #[test]
+    fn task_result_goal_uses_requested_then_recorder_backed_session_goal() {
+        assert_eq!(
+            task_result_goal(
+                "evolve",
+                Some("goal_skill_quality"),
+                "goal_self_improvement"
+            ),
+            "goal_skill_quality"
+        );
+        assert_eq!(
+            task_result_goal("evolve", None, "goal_self_improvement"),
+            "goal_self_improvement"
+        );
+        assert_eq!(
+            task_result_goal("product", Some("goal_skill_quality"), "goal_x"),
+            "goal_product_value"
+        );
+    }
+
+    #[tokio::test]
+    async fn proposal_failure_returns_without_attempting_the_link() {
+        let (state, store, actor) = state_with_goal("goal_self_improvement").await;
+        store.fail_on_append(1);
+
+        let error = task_result_patch_in(
+            &state,
+            &actor,
+            &task_result_args(None),
+            "goal_self_improvement",
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.to_string().contains("injected append failure 1"));
+        assert_eq!(store.append_attempts(), 1, "link must not be attempted");
+        let failed_events = store.failed_events();
+        assert_eq!(failed_events.len(), 1);
+        assert_eq!(failed_events[0].kind, "patch.proposed");
+        assert!(contains_string_field(
+            &serde_json::to_value(&failed_events[0]).unwrap(),
+            "id",
+            "patch_run_42_03"
+        ));
+        assert_no_item_5b_events(&store.events());
+        assert_no_item_5b_events(&failed_events);
+        assert!(state
+            .get_node(NodeId::new("patch_run_42_03"))
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn link_failure_surfaces_after_proposal_without_item_5b_events() {
+        let (state, store, actor) = state_with_goal("goal_self_improvement").await;
+        // propose_patch appends its domain event and paired graph ops; the
+        // third append is the `advances` link.
+        store.fail_on_append(3);
+
+        let error = task_result_patch_in(
+            &state,
+            &actor,
+            &task_result_args(None),
+            "goal_self_improvement",
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.to_string().contains("injected append failure 3"));
+        let failed_events = store.failed_events();
+        assert_eq!(failed_events.len(), 1);
+        assert_eq!(failed_events[0].kind, "state.ops_applied");
+        assert!(
+            contains_advances_link(&serde_json::to_value(&failed_events[0]).unwrap()),
+            "the injected failure must reject the goal link"
+        );
+        assert!(
+            state
+                .get_node(NodeId::new("patch_run_42_03"))
+                .await
+                .is_some(),
+            "proposal remains recorded before the link failure"
+        );
+        assert!(state
+            .outgoing(NodeId::new("patch_run_42_03"), Some("advances"))
+            .await
+            .is_empty());
+        assert_no_item_5b_events(&store.events());
+        assert_no_item_5b_events(&failed_events);
     }
 
     #[test]
